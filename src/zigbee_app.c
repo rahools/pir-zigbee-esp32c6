@@ -50,9 +50,13 @@ static const char *TAG = "zigbee";
         .platform_config = ESP_ZIGBEE_PLATFORM_CONFIG(),                                                               \
     }
 
+#define COORD_SHORT_ADDR 0x0000
+#define COORD_ENDPOINT   1
+
 static EventGroupHandle_t s_events;
 static bool s_factory_new;
 static bool s_work_started;
+static volatile bool s_left_network;
 static esp_timer_handle_t s_comm_timer;
 static uint32_t s_comm_mode;
 
@@ -79,6 +83,11 @@ static void schedule_commissioning(uint32_t mode, uint32_t delay_ms)
     ESP_ERROR_CHECK(esp_timer_start_once(s_comm_timer, (uint64_t)delay_ms * 1000ULL));
 }
 
+static void set_sleepy(bool sleepy)
+{
+    ezb_nwk_set_rx_on_when_idle(!sleepy);
+}
+
 static void start_app_work(bool factory_new)
 {
     if (s_work_started) {
@@ -86,6 +95,7 @@ static void start_app_work(bool factory_new)
     }
     s_work_started = true;
     s_factory_new = factory_new;
+    s_left_network = false;
     xEventGroupSetBits(s_events, EVT_NET_READY);
 }
 
@@ -108,11 +118,14 @@ static void set_occupancy(bool occupied)
 
 static ezb_err_t report_attr(uint16_t cluster_id, uint16_t attr_id)
 {
+    /* Send to the coordinator directly. ADDR_MODE_NONE needs a Z2M binding from
+     * a completed interview, which a first join / re-pair often does not have. */
     ezb_zcl_report_attr_cmd_t cmd = {
         .cmd_ctrl =
             {
                 .fc.direction = EZB_ZCL_CMD_DIRECTION_TO_CLI,
-                .dst_addr.addr_mode = EZB_ADDR_MODE_NONE,
+                .dst_addr = EZB_ADDRESS_SHORT(COORD_SHORT_ADDR),
+                .dst_ep = COORD_ENDPOINT,
                 .src_ep = APP_ZB_ENDPOINT_ID,
                 .cluster_id = cluster_id,
             },
@@ -177,31 +190,49 @@ static void report_battery(void)
 static void app_work_task(void *arg)
 {
     (void)arg;
-    xEventGroupWaitBits(s_events, EVT_NET_READY, pdTRUE, pdTRUE, portMAX_DELAY);
 
-    if (s_factory_new) {
-        ESP_LOGI(TAG, "First join: stay awake %d ms for Zigbee2MQTT interview", APP_INTERVIEW_HOLD_MS);
-        vTaskDelay(pdMS_TO_TICKS(APP_INTERVIEW_HOLD_MS));
-        report_battery();
-        report_occupancy(motion_is_active());
+    for (;;) {
+        xEventGroupWaitBits(s_events, EVT_NET_READY, pdTRUE, pdTRUE, portMAX_DELAY);
+
+        if (s_factory_new) {
+            ESP_LOGI(TAG, "First join: RX on for %d ms so Zigbee2MQTT can interview", APP_INTERVIEW_HOLD_MS);
+            vTaskDelay(pdMS_TO_TICKS(APP_INTERVIEW_HOLD_MS));
+            if (s_left_network) {
+                ESP_LOGW(TAG, "Left during interview; waiting to rejoin");
+                continue;
+            }
+            if (esp_zigbee_lock_acquire(pdMS_TO_TICKS(2000))) {
+                set_sleepy(true);
+                esp_zigbee_lock_release();
+            }
+            report_battery();
+            report_occupancy(motion_is_active());
+            vTaskDelay(pdMS_TO_TICKS(APP_TX_SETTLE_MS));
+            if (s_left_network) {
+                continue;
+            }
+            deep_sleep_enter();
+        }
+
+        const bool motion = motion_is_active() || deep_sleep_woke_from_pir();
+        if (motion) {
+            ESP_LOGI(TAG, "Motion path");
+            report_occupancy(true);
+            report_battery();
+            motion_wait_until_clear(APP_PIR_CLEAR_TIMEOUT_MS);
+            report_occupancy(false);
+        } else {
+            ESP_LOGI(TAG, "Timer / battery path");
+            report_battery();
+        }
+
         vTaskDelay(pdMS_TO_TICKS(APP_TX_SETTLE_MS));
+        if (s_left_network) {
+            ESP_LOGW(TAG, "Left network; waiting to rejoin");
+            continue;
+        }
         deep_sleep_enter();
     }
-
-    const bool motion = motion_is_active() || deep_sleep_woke_from_pir();
-    if (motion) {
-        ESP_LOGI(TAG, "Motion path");
-        report_occupancy(true);
-        report_battery();
-        motion_wait_until_clear(APP_PIR_CLEAR_TIMEOUT_MS);
-        report_occupancy(false);
-    } else {
-        ESP_LOGI(TAG, "Timer / battery path");
-        report_battery();
-    }
-
-    vTaskDelay(pdMS_TO_TICKS(APP_TX_SETTLE_MS));
-    deep_sleep_enter();
 }
 
 static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
@@ -220,9 +251,10 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
             ESP_LOGI(TAG, "Device started up in%s factory-reset mode", ezb_bdb_is_factory_new() ? "" : " non");
             if (ezb_bdb_is_factory_new()) {
                 ESP_LOGI(TAG, "Factory-new: steering (Permit join must be on)");
+                set_sleepy(false);
                 ezb_bdb_start_top_level_commissioning(EZB_BDB_MODE_NETWORK_STEERING);
             } else {
-                ezb_nwk_set_rx_on_when_idle(false);
+                set_sleepy(true);
                 start_app_work(false);
             }
         } else {
@@ -238,7 +270,8 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
             ESP_LOGI(TAG, "Joined: PAN 0x%04hx EXT 0x%llx ch %d short 0x%04hx", ezb_nwk_get_panid(),
                      (unsigned long long)extended_pan_id.u64, ezb_nwk_get_current_channel(),
                      ezb_nwk_get_short_address());
-            ezb_nwk_set_rx_on_when_idle(false);
+            /* Stay reachable so Z2M can interview. Sleepy after the hold. */
+            set_sleepy(false);
             start_app_work(true);
         } else {
             if (status == EZB_BDB_STATUS_NO_NETWORK) {
@@ -252,6 +285,15 @@ static bool esp_zigbee_app_signal_handler(const ezb_app_signal_t *app_signal)
     case EZB_ZDO_SIGNAL_LEAVE: {
         const ezb_zdo_signal_leave_params_t *leave_params = ezb_app_signal_get_params(app_signal);
         ESP_LOGI(TAG, "Left network type=0x%02x", leave_params->leave_type);
+        s_left_network = true;
+        s_work_started = false;
+        set_sleepy(false);
+        if (leave_params->leave_type == EZB_ZDO_LEAVE_TYPE_REJOIN) {
+            ESP_LOGI(TAG, "Leave-with-rejoin; steering");
+        } else {
+            ESP_LOGI(TAG, "Removed (e.g. Z2M delete); steering to rejoin");
+        }
+        schedule_commissioning(EZB_BDB_MODE_NETWORK_STEERING, 500);
     } break;
     case EZB_NWK_SIGNAL_PERMIT_JOIN_STATUS: {
         uint8_t duration = *(uint8_t *)ezb_app_signal_get_params(app_signal);
